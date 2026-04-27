@@ -21,12 +21,12 @@ The goal is not just to scaffold a metrics script. The repo must be a **real pla
 | Component | Status | Quality Bar |
 |---|---|---|
 | **Repo scaffolding** | New | Standalone polyrepo layout with Docker, FastAPI, tests, docs, and `GEMINI.md` |
-| **LangGraph evaluator runtime** | New | Deterministic DAG, no ad-hoc sequential script as core runtime |
+| **LangGraph evaluator runtime** | New | Deterministic DAG with circuit breaker and pre-flight logic |
 | **Audit Contract client** | New | Fetches `GET /eval/dataset` from audited agents and validates payloads |
-| **Batch execution engine** | New | Async HTTP, bounded concurrency, retry/backoff, partial failure tolerance |
+| **Batch execution engine** | New | Async HTTP, bounded concurrency, systemic failure detection (circuit breaker) |
 | **Scorers** | New | Deterministic scorers for schema, logic, SQL AST, and fuzzy matching |
 | **Semantic judge** | New | Optional only; structured JSON output, disabled unless dataset requires it |
-| **FastAPI** | New | `POST /evaluate/{agent_name}`, `GET /health`, `GET /runs/{run_id}` |
+| **FastAPI** | New | `POST /evaluate/{agent_name}` (Async), `GET /jobs/{job_id}`, `GET /health` |
 | **CLI** | New | Operator entrypoint for local/dev execution |
 | **Observability** | New | `structlog` JSON logs + MLflow params/metrics/artifacts |
 | **Delta audit persistence** | New | Append-only per-sample audit rows keyed by `run_id` + `sample_id` |
@@ -37,6 +37,9 @@ The goal is not just to scaffold a metrics script. The repo must be a **real pla
 
 | Area | Change | Why |
 |---|---|---|
+| **Execution Pattern** | Switch to **Asynchronous Jobs** | Prevents HTTP timeouts for long-running batch audits (>60s) |
+| **Resiliency** | Add **Pre-flight Check** node | Validates contract/connectivity with 1 sample before burning resources on a full batch |
+| **Stability** | Add **Systemic Failure Circuit Breaker** | Aborts the run if failure rate hits 100% early (e.g., first 5-10 samples) |
 | **Runtime shape** | Replace CLI-only framing with **FastAPI + CLI + LangGraph** | Global guidelines require every agent to have its own API and standardized runtime |
 | **Repo structure** | Add `Dockerfile`, `docker-compose.yml`, `README.md`, `pyproject.toml`, `GEMINI.md`, `src/agent/`, `src/api/` | Previous draft was missing core repo/runtime assets |
 | **Audit Contract** | Treat `GET /eval/dataset` response as a **bare JSON list** of `EvaluationSample` objects | Aligns with `PLANNING_AGENT_GUIDELINES.md` |
@@ -306,12 +309,17 @@ Create in `src/models/evaluation_models.py`:
   - `list_evaluation_key: str | None = None`
 - `EvaluationDataset`
   - `schema_version: str = "1.0.0"`
+  - `dataset_hash: str`
   - `samples: list[EvaluationSample]`
 - `EvaluationRunRequest`
   - `agent_name: str`
   - `max_samples: int | None = None` (`POST /evaluate/{agent_name}` defaults omitted values to `20`; CLI leaves omitted values uncapped in v1)
   - `fail_on_critical: bool = True`
   - `semantic_judge_enabled: bool | None = None`
+- `EvaluationRunResponse`
+  - `job_id: str`
+  - `status: Literal["accepted", "running", "completed", "failed", "aborted"]`
+  - `message: str`
 - `PredictionRecord`
   - `run_id: str`
   - `agent_name: str`
@@ -327,6 +335,7 @@ Create in `src/models/evaluation_models.py`:
 - `EvaluationRunSummary`
   - `run_id: str`
   - `agent_name: str`
+  - `status: Literal["passed", "warning", "critical", "systemic_failure"]`
   - `total_samples: int`
   - `success_count: int`
   - `failure_count: int`
@@ -341,7 +350,6 @@ Create in `src/models/evaluation_models.py`:
     - `semantic_match_mean`
     - `overall_score_mean`
     Keys for scorers not used in a run still exist with value `0.0`.
-  - `status: Literal["passed", "warning", "critical"]`
 - `AuditLogRecord`
   - `run_id: str`
   - `agent_name: str`
@@ -419,18 +427,19 @@ Default endpoint map:
 
 **Goal:** Build Agent 7 as a real deterministic graph, not an orchestration script hidden inside `main.py`.
 
-#### [NEW ARCHITECTURE] Deterministic DAG
+#### [NEW ARCHITECTURE] Deterministic DAG with Circuit Breaker
 
-Agent 7 uses a **Deterministic DAG** LangGraph pattern.
+Agent 7 uses a **Deterministic DAG** LangGraph pattern with a circuit breaker for systemic failures.
 
 **Nodes**
 1. `load_agent_config`
 2. `fetch_golden_dataset`
 3. `normalize_samples`
-4. `run_predictions_batch`
-5. `score_predictions`
-6. `persist_audit_artifacts`
-7. `publish_mlflow_summary`
+4. `pre_flight_check`
+5. `run_predictions_batch`
+6. `score_predictions`
+7. `persist_audit_artifacts`
+8. `publish_mlflow_summary`
 
 **Node behavior**
 - `load_agent_config`
@@ -446,10 +455,15 @@ Agent 7 uses a **Deterministic DAG** LangGraph pattern.
   - rejects `precision_recall` samples missing `list_evaluation_key`
   - records rejected samples as structured run errors
   - forwards only valid samples
+- `pre_flight_check`
+  - executes exactly **one** sample from the normalized dataset
+  - if the single sample fails with a connection error or 5xx, the run is aborted immediately as a `systemic_failure`
+  - prevents starting a large batch when the target agent is unreachable
 - `run_predictions_batch`
   - executes the audited agent endpoint for each valid sample
   - bounded concurrency only
-  - never aborts the run for individual sample failures
+  - **Circuit Breaker:** if the failure rate hits 100% after the first 5 samples, the batch is aborted immediately
+  - never aborts the run for isolated sample failures once the circuit breaker threshold is passed
   - assumes audited agents are already running against the correct environment catalog for the current `APP_ENV`
 - `score_predictions`
   - scores per sample, not as a single batch aggregate
@@ -480,7 +494,8 @@ Agent 7 uses a **Deterministic DAG** LangGraph pattern.
 - linear happy path across all nodes
 - conditional edge after `fetch_golden_dataset`: fail fast if payload invalid or empty
 - conditional edge after `normalize_samples`: fail fast if zero valid samples remain after rejection
-- conditional edge after `run_predictions_batch`: continue to scoring if at least one prediction exists; hard fail if zero predictions succeeded and all failed terminally
+- conditional edge after `pre_flight_check`: fail fast if systemic failure detected (e.g., agent unreachable)
+- conditional edge after `run_predictions_batch`: continue to scoring if at least one prediction exists; hard fail if circuit breaker tripped or all failed terminally
 
 #### [NEW] `state.py`
 - TypedDict or Pydantic state model for graph state
@@ -501,6 +516,7 @@ Agent 7 uses a **Deterministic DAG** LangGraph pattern.
   - timeout
   - connection error
   - HTTP 5xx
+  - HTTP 429 (Too Many Requests, handling upstream rate limits)
 - return structured `PredictionRecord` with `status="timeout"` or `status="error"` instead of crashing batch execution
 
 #### [MODIFY] `batch_evaluator.py`
@@ -595,20 +611,21 @@ Logging:
 Endpoints:
 1. `POST /evaluate/{agent_name}`
    - request body: `EvaluationRunRequest`
-   - response: `EvaluationRunSummary`
-   - synchronous in v1: the request blocks until evaluation completes
+   - response: `EvaluationRunResponse`
+   - **Asynchronous:** returns `job_id` and `status="accepted"` immediately
+   - triggers the LangGraph execution in a background task
    - when `max_samples` is omitted in the API request, default it to `20`
-2. `GET /runs/{run_id}`
-   - reads the local API cache at `./data/runs/{run_id}.json`
+2. `GET /jobs/{job_id}`
+   - returns the current status and latest summary if available
+   - reads from the local API cache at `./data/runs/{job_id}.json`
    - returns 404 with structured error JSON if the file does not exist
 3. `GET /health`
    - returns agent metadata, version, MLflow URI, semantic judge status
 
 Rules:
-- heavy evaluation work runs in `run_in_threadpool`
+- heavy evaluation work runs in background tasks using `BackgroundTasks` (FastAPI)
 - API only triggers graph execution; graph owns business logic
 - all errors returned as structured JSON
-- `run_in_threadpool` keeps FastAPI responsive, but the caller still waits for the final summary in v1
 
 #### [NEW] CLI (`src/cli/runner.py` + `main.py`)
 
@@ -620,7 +637,7 @@ Supported flags:
 
 CLI behavior:
 - invokes the same graph runtime as the API
-- prints only summary output for operator convenience
+- **Synchronous:** prints progress bars and summary output for operator convenience
 - detailed logs still go through `structlog`
 - CLI has no default sample cap when `--max-samples` is omitted
 
@@ -689,6 +706,12 @@ Delta audit schema:
 - `target_json: STRING`
 - `error_json: STRING` (nullable)
 - `created_at: TIMESTAMP`
+
+**Data Safety & PII Handling (Unity Catalog Dynamic Data Masking):**
+- Agent 7 persists the full, raw JSON payloads (`prediction_json`, `target_json`, `error_json`) into the Delta table.
+- Data safety is enforced downstream at the database layer using Databricks Unity Catalog Column-Level Security (CLS).
+- A SQL policy masks the JSON columns so that only authorized principals (e.g., `auditor_admin` role) can read the raw JSON; unauthorized queries return `[MASKED]`.
+- This ensures Agent 7 remains highly performant (no active DLP scanning overhead in the Python runtime) while preserving the original payloads for break-glass debugging and audits.
 
 #### [NEW] Run summary persistence
 - persist each completed run summary to `./data/runs/{run_id}.json` as a local API cache
@@ -819,12 +842,13 @@ Delta audit schema:
 | 2 | Typed config + Pydantic models | Step 1 | Config and contracts validate cleanly |
 | 3 | LangGraph state + evaluator graph | Step 2 | Graph runs with mocked inputs |
 | 4 | Async client + bounded batch execution | Step 3 | Predictions collected with retries and partial failure support |
-| 5 | Deterministic scorers + scoring router | Step 4 | Per-sample score results produced |
-| 6 | MLflow + Delta persistence | Step 5 | Audit artifacts and immutable rows written |
-| 7 | FastAPI + CLI entrypoints | Step 6 | API and CLI both trigger full evaluation |
-| 8 | Tests (unit + integration + E2E) | Step 7 | `pytest` green without live LLM |
-| 9 | Semantic judge optional path | Step 8 | `semantic_match` works when explicitly enabled |
-| 10 | README + docs + GEMINI | Step 8 | Repo is coding-ready and portfolio-ready |
+| 5 | **Pre-flight & Circuit Breaker logic** | Step 4 | Run aborts correctly on systemic failure |
+| 6 | Deterministic scorers + scoring router | Step 5 | Per-sample score results produced |
+| 7 | MLflow + Delta persistence | Step 6 | Audit artifacts and immutable rows written |
+| 8 | FastAPI (Async) + CLI entrypoints | Step 7 | API (async) and CLI trigger full evaluation |
+| 9 | Tests (unit + integration + E2E) | Step 8 | `pytest` green without live LLM |
+| 10 | Semantic judge optional path | Step 9 | `semantic_match` works when explicitly enabled |
+| 11 | README + docs + GEMINI | Step 10 | Repo is coding-ready and portfolio-ready |
 
 ---
 
@@ -857,7 +881,8 @@ SEMANTIC_JUDGE_ENABLED=true pytest tests/test_scorers.py -v -k semantic
   - `TARGET_SCHEMA`
   - `MLFLOW_EXPERIMENT_NAME`
 - `docker-compose up` -> FastAPI on `:8007`; MLflow artifacts appear in the configured Databricks experiment
-- `POST /evaluate/profiling` against a mock or real profiling agent -> returns `EvaluationRunSummary`
+- `POST /evaluate/profiling` -> returns `EvaluationRunResponse` with `job_id` and `status="accepted"`
+- `GET /jobs/{job_id}` -> returns `EvaluationRunSummary` when complete
 - MLflow run contains params, metrics, and summary artifacts
 - Delta audit log contains one row per evaluated sample
 - failed or timed-out samples do not prevent successful samples from being scored

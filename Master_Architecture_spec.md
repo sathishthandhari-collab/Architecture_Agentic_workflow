@@ -50,7 +50,7 @@ Build a **production-grade, end-to-end agentic data pipeline** on Databricks + D
 
 ## 3. Agent Topology
 
-Six agents connected through a central orchestrator. Each agent is independently deployable via FastAPI and wired together in month 6.
+Seven agents connected through a central orchestrator, plus a central auditor. Each agent is independently deployable via FastAPI and wired together in month 6.
 
 ```
                           ┌─────────────────────────┐
@@ -84,13 +84,13 @@ Six agents connected through a central orchestrator. Each agent is independently
 
 | Agent | Pattern | Rationale |
 |---|---|---|
-| Agent 1 — Profiling | **ReAct (tool-use)** | Observe data → reason about next tool → act. Four tools in LLM-decided order. |
+| Agent 1 — Profiling | **Deterministic DAG** | Fixed-order tool execution (Schema → Stats → Pattern → PII → Relation), then LLM interpretation. No LLM-decided tool routing. |
 | Agent 2 — Modeling ★ | **Plan-and-Execute + Reflection** | Multi-step reasoning with self-critique. Hardest task — needs planning loop. |
 | Agent 3 — Builder | **Deterministic DAG** | No LLM loop. DV2Spec → template-based code gen. LLM only for edge cases. |
 | Agent 4 — DQ & Audit | **Rule engine + LLM remediation** | Validation is deterministic. LLM only invoked on failure to suggest fixes. |
 | Agent 5 — Orchestrator | **State Machine (LangGraph)** | Predefined node sequence, conditional edges, HITL interrupts, retry branches. |
 | Agent 6 — Semantic | **ReAct (tool-use)** | Intent → metric lookup → SQL gen → observe result → format. |
-| Agent 7 — Auditor | **Central Scorer** | Calls `/eval/dataset` → runs agent → scores vs. ground truth. |
+| Agent 7 — Auditor | **Deterministic DAG** | Fetch golden dataset → run predictions → deterministic scoring → persist audit → publish summary. Semantic judge optional. |
 
 ---
 
@@ -112,15 +112,20 @@ Six agents connected through a central orchestrator. Each agent is independently
 
 ### 4.2 Docker Services
 
-Docker only hosts the stateless components:
+Docker only hosts the stateless components. Each agent is its own Docker service in its own polyrepo, each on a dedicated port:
 
-```yaml
-# docker-compose.yml — conceptual layout
-services:
-  agent:          ./Dockerfile           # FastAPI on :8000 (all 6 agents)
-  ui:             ./Dockerfile           # Streamlit on :8501
-  # (No Bitnami PySpark clusters required)
-```
+| Agent | Service | Port |
+|---|---|---|
+| Agent 1 — Profiling | `agent1-api` | `:8001` |
+| Agent 2 — Modeling | `agent2-api` | `:8002` |
+| Agent 3 — Builder | `agent3-api` | `:8003` |
+| Agent 4 — DQ & Audit | `agent4-api` | `:8004` |
+| Agent 5 — Orchestrator | `agent5-api` | `:8005` |
+| Agent 6 — Semantic | `agent6-api` | `:8006` |
+| Agent 7 — Auditor | `agent7-api` | `:8007` |
+| UI (Streamlit) | `ui` | `:8501` |
+
+Each agent's `docker-compose.yml` runs its own FastAPI service. No Bitnami PySpark clusters required — all Spark operations route to Databricks.
 
 ### 4.3 Dev ↔ Prod Portability (The 1-Line Config Swap)
 
@@ -386,6 +391,56 @@ User trigger
 
 ---
 
+### Agent 7 — Auditor (Central Quality Gate)
+**Input:** Agent name → fetches golden dataset from target agent's `GET /eval/dataset`  
+**Output:** `EvaluationRunSummary` + per-sample `AuditLogRecord` rows in Delta Lake  
+**FastAPI endpoints:** `POST /evaluate/{agent_name}`, `GET /runs/{run_id}`, `GET /health`
+
+```
+Agent name (e.g., "profiling")
+         │
+         ▼
+┌──────────────────────────────────────┐
+│       Deterministic DAG (LangGraph)   │
+│                                       │
+│  Node 1: load_agent_config            │
+│  → reads config/agents.yaml           │
+│                                       │
+│  Node 2: fetch_golden_dataset         │
+│  → GET /eval/dataset from agent       │
+│                                       │
+│  Node 3: normalize_samples            │
+│  → validate each EvaluationSample     │
+│                                       │
+│  Node 4: run_predictions_batch        │
+│  → async HTTP calls to agent endpoint │
+│  → bounded concurrency + retry        │
+│                                       │
+│  Node 5: score_predictions            │
+│  → deterministic scorers first        │
+│  → semantic judge optional only       │
+│                                       │
+│  Node 6: persist_audit_artifacts      │
+│  → append-only Delta audit rows       │
+│                                       │
+│  Node 7: publish_mlflow_summary       │
+│  → metrics + artifacts to MLflow      │
+└────────────────┬─────────────────────┘
+                 │
+                 ▼
+   EvaluationRunSummary (Pydantic v2)
+   + Delta: {TARGET_CATALOG}.{TARGET_SCHEMA}.audit_log
+   + MLflow: run params, metrics, artifacts
+```
+
+**Key models:** `EvaluationSample`, `EvaluationRunRequest`, `EvaluationRunSummary`, `PredictionRecord`, `AuditLogRecord`, `ScoreBreakdown`
+
+**Scoring router:** `schema_only` → schema_scorer, `precision_recall` → logic_scorer, `sql_ast_match` → sql_scorer, `fuzzy_match` → fuzzy_scorer, `semantic_match` → semantic_judge (optional, disabled by default).
+
+**Full specification:** See `eval agent/Eval-agent-product-spec.md` for the complete implementation plan.
+
+---
+
 ## 6. Data Architecture
 
 ### 6.1 Banking Domain — Source Tables (Faker-generated)
@@ -511,7 +566,40 @@ Agent 6 IN   →  NLQuery           →  NL question string
 Agent 6 OUT  →  QueryResult       →  SQL + result + lineage
 ```
 
+**Contract Registry:**
+
+Each contract model is owned by the agent that produces it. Field-level schemas are defined in the owning agent's product spec and code — not duplicated here. When building a downstream agent, read the upstream agent's `shared/models/` to understand the contract.
+
+| Contract Model | Owner | Consumers | Defined In | Version | Status |
+|---|---|---|---|---|---|
+| `ProfileReport` | Agent 1 | Agent 2, Agent 5, Agent 7 | `profiling agent/src/models/profile_report.py` | 2.0.0 | ✅ Built |
+| `SourceConfig` | Agent 1 | Agent 1 (input), Agent 7 | `profiling agent/src/models/source_config.py` | 1.0.0 | ✅ Built |
+| `DV2Spec` | Agent 2 | Agent 3, Agent 5, Agent 7 | TBD — Agent 2 not yet built | — | ⏳ Planned |
+| `BuildManifest` | Agent 3 | Agent 4, Agent 5 | TBD — Agent 3 not yet built | — | ⏳ Planned |
+| `ValidationReport` | Agent 4 | Agent 5, Agent 7 | TBD — Agent 4 not yet built | — | ⏳ Planned |
+| `RunState` | Agent 5 | All agents (orchestrator state) | TBD — Agent 5 not yet built | — | ⏳ Planned |
+| `NLQuery` | Agent 6 (input) | Agent 6 | TBD — Agent 6 not yet built | — | ⏳ Planned |
+| `QueryResult` | Agent 6 | Agent 5, Agent 7 | TBD — Agent 6 not yet built | — | ⏳ Planned |
+| `EvaluationSample` | Per-agent | Agent 7 (via `/eval/dataset`) | Each agent's `tests/fixtures/golden/` | 1.0.0 | ✅ Defined |
+| `EvaluationRunSummary` | Agent 7 | Agent 5, dashboards | `eval agent/Eval-agent-product-spec.md` | 1.0.0 | ✅ Defined |
+
 **Schema versioning:** Every Pydantic model carries `schema_version: str = "1.0.0"`. Breaking changes require a major version bump and migration script.
+
+**What constitutes a breaking change:**
+
+| Change Type | Classification | Action Required |
+|---|---|---|
+| Adding a field with a default value | **Non-breaking** (minor bump) | No downstream changes needed |
+| Adding a required field without default | **Breaking** (major bump) | Update all downstream consumers |
+| Renaming a field | **Breaking** (major bump) | Migration script required |
+| Removing a field | **Breaking** (major bump) | Migration script required |
+| Changing a field's type | **Breaking** (major bump) | Migration script required |
+| Adding a new enum value | **Non-breaking** (minor bump) | Downstream should handle unknown values gracefully |
+
+**Versioning protocol:**
+1. Migration scripts live in `shared/migrations/` inside the source agent repo (the agent that owns the model).
+2. Downstream agents validate `schema_version` on ingestion: minor version mismatch → warning log, major version mismatch → hard fail with descriptive error.
+3. Polyrepo propagation workflow: (1) Update model in source agent → (2) Run source agent tests → (3) Copy updated `shared/models/` to downstream repos → (4) Run downstream tests → (5) If any fail, write migration script.
 
 **Retrieval posture:** This is a structured data processing pipeline, not a RAG system. No vector DB, no embeddings. Agent 2 uses few-shot DV2.0 examples embedded in the system prompt (~20 static patterns). Agent 6 uses structured API lookup against dbt Semantic Layer / Unity Catalog metadata. All other agents operate on fully specified input.
 
@@ -529,8 +617,9 @@ Agent 6 OUT  →  QueryResult       →  SQL + result + lineage
 | Agent 2 — Modeling ★ | **Gemini 3.0 Pro** | Deep multi-step reasoning: entity recognition, BK inference, Hub/Link/Sat classification. Hardest task — needs Pro's reasoning depth. |
 | Agent 3 — Builder | **Gemini 3.0 Flash** | Template-based code gen. LLM only for edge cases. Flash is sufficient. |
 | Agent 4 — DQ & Audit | **Gemini 3.0 Flash** | Rule evaluation, structured checks. LLM only for remediation suggestions. |
-| Agent 5 — Orchestrator | N/A | State machine — no LLM calls. Pure LangGraph routing. |
+| Agent 5 — Orchestrator | **None (v1)** | Pure LangGraph routing. No LLM calls. LLM may be added in v2 for dynamic error interpretation. |
 | Agent 6 — Semantic | **Gemini 3.0 Flash** | Intent parsing + SQL gen. Structured task. Flash handles it well. |
+| Agent 7 — Auditor | **Gemini 3.0 Pro** (optional) | Semantic judge only — disabled by default. Deterministic scorers are primary. |
 
 ### Fallback Chain
 
@@ -547,7 +636,7 @@ Agent 6 OUT  →  QueryResult       →  SQL + result + lineage
 
 **Prompt design principles:**
 - Structured JSON output enforced on all LLM calls (Pydantic validation on response)
-- System prompts are versioned files in `src/agent/prompts/`, never inline strings
+- System prompts are versioned files in `src/agent/prompts/`, never inline strings. Each prompt file carries a version number and date in its header (e.g., `# v1.2 — 2026-04-15`).
 - Few-shot examples embedded for Agents 2 and 6 (reasoning-heavy tasks)
 - Temperature = 0 for code generation tasks, 0.2 for interpretation tasks
 - If output fails Pydantic validation, LLM is re-prompted with the validation error (retry node in LangGraph, max 3)
@@ -577,16 +666,19 @@ Agent 6 OUT  →  QueryResult       →  SQL + result + lineage
 
 | Layer | Tool | Captures |
 |---|---|---|
-| LLM calls | LangSmith (or `langchain.callbacks` file logger) | Prompt, completion, tokens, latency, cost |
+| LLM calls | `litellm` callbacks → structlog | Token count, latency, cost estimate, model name, success/failure |
 | Agent runs | `structlog` (structured JSON logging) | State transitions, tool invocations, errors, durations |
+| Experiment tracking | MLflow | Parameters, metrics, artifacts per run. Central dashboard on Databricks. |
 | Pipeline runs | RunState persisted to Delta Lake | Full trace — agents, timestamps, errors, HITL decisions |
 | Spark jobs | Spark UI (port 4040 in Docker) | Job/stage/task metrics, memory, shuffle |
+
+**Observability policy:** MLflow is mandatory for all agents — experiment tracking, metrics, and artifacts. structlog is mandatory for operational JSON logging. LLM call tracing is handled via `litellm` callbacks logged through structlog and tracked in MLflow. LangSmith is not used.
 
 ### 10.2 Reliability
 
 **Retry policy:** LLM calls retry 3× with exponential backoff on timeout/rate-limit/malformed-output. Tool execution retries 2× on transient Spark errors. Agent-to-agent (orchestrator) retries 2× on HTTP 5xx. After exhaustion → pipeline pauses → HITL escalation.
 
-**Graceful degradation:** LiteLLM failover chain (Gemini Pro → Gemini Flash → Ollama). Databricks offline → fall back to local Spark + file-based Delta. Agent failure → orchestrator persists RunState checkpoint, surfaces error in Streamlit.
+**Graceful degradation:** LiteLLM failover chain (Gemini Pro → Gemini Flash → Ollama). Agent failure → orchestrator persists RunState checkpoint, surfaces error in Streamlit.
 
 ### 10.3 Security Scope
 
@@ -605,13 +697,49 @@ Tools raise typed exceptions (`ToolTimeoutError`, `ToolValidationError`, `ToolEx
 
 *Detailed retry configs, timeout values, and per-agent failure handling → per-agent specs.*
 
+**Standard Error JSON Format:**
+
+All agents must return errors in this structure for consistency across the platform:
+
+```json
+{
+  "error": {
+    "code": "TOOL_TIMEOUT",
+    "message": "PySpark schema analysis exceeded 120s timeout",
+    "agent_id": "profiling",
+    "run_id": "uuid",
+    "timestamp": "ISO-8601",
+    "retryable": true
+  }
+}
+```
+
+**Error Code Registry:**
+
+| Code | Category | HTTP Status | Retryable | Description |
+|---|---|---|---|---|
+| `TOOL_TIMEOUT` | Tool | 504 | Yes | Tool execution exceeded configured timeout |
+| `TOOL_VALIDATION_ERROR` | Tool | 422 | No | Tool input failed Pydantic validation |
+| `TOOL_EXECUTION_ERROR` | Tool | 500 | Yes | Tool runtime failure (Spark, file I/O) |
+| `LLM_TIMEOUT` | LLM | 504 | Yes | LLM API call timed out |
+| `LLM_RATE_LIMIT` | LLM | 429 | Yes | LLM rate limit hit |
+| `LLM_MALFORMED_OUTPUT` | LLM | 502 | Yes | LLM response failed Pydantic parsing |
+| `LLM_PROVIDER_ERROR` | LLM | 502 | Yes | LLM provider returned an error |
+| `CONTRACT_MISMATCH` | Contract | 409 | No | Input model `schema_version` incompatible |
+| `CONTRACT_VALIDATION` | Contract | 422 | No | Input payload failed Pydantic validation |
+| `DATABRICKS_AUTH_ERROR` | Infra | 401 | No | Databricks authentication failed |
+| `DATABRICKS_COMPUTE_ERROR` | Infra | 503 | Yes | Databricks compute unavailable |
+| `DELTA_WRITE_ERROR` | Infra | 500 | Yes | Failed to write to Delta Lake |
+| `AGENT_UNREACHABLE` | Inter-agent | 503 | Yes | Downstream agent HTTP call failed |
+| `HITL_REJECTION` | Workflow | 200 | No | Human reviewer rejected the output |
+
 ---
 
 ## 11. Repository Structure
 
 ### Polyrepo layout — one repo per agent
 
-Each agent is a standalone GitHub repository. This maximises portfolio impact (6 pinned repos vs 1) and makes each agent independently browsable with its own README, Loom demo, and Docker setup.
+Each agent is a standalone GitHub repository. This maximises portfolio impact (7 pinned repos vs 1) and makes each agent independently browsable with its own README, Loom demo, and Docker setup.
 
 | Repo | Purpose | Key output |
 |---|---|---|
@@ -622,8 +750,17 @@ Each agent is a standalone GitHub repository. This maximises portfolio impact (6
 | `banking-dq-audit-agent` | Agent 4 — DQ & Audit | ValidationReport + audit log |
 | `banking-orchestrator` | Agent 5 — Pipeline Orchestrator | E2E run + Streamlit UI |
 | `banking-semantic-agent` | Agent 6 — NL2SQL Semantic Layer | QueryResult |
+| `banking-eval-framework` | Agent 7 — Auditor | EvaluationRunSummary + audit log |
 
-**Shared code strategy:** Pydantic contract models (ProfileReport, DV2Spec, etc.) and Spark utilities are copied into each agent repo under `shared/`. At portfolio scale, controlled duplication is simpler than publishing a shared package. If a contract changes, update the downstream agent repos.
+**Shared code strategy:** Pydantic contract models (ProfileReport, DV2Spec, etc.) and Spark utilities are copied into each agent repo under `shared/`. At portfolio scale, controlled duplication is simpler than publishing a shared package.
+
+**Shared model propagation workflow:** When a contract model changes:
+1. Update the model in the source agent repo (the agent that owns the output model).
+2. Run source agent tests — ensure all pass.
+3. Copy the updated `shared/models/` files to all downstream consumer repos.
+4. Run downstream agent tests — ensure all pass.
+5. If any downstream tests fail, write a migration script in `shared/migrations/`.
+6. Bump `schema_version` per the versioning protocol in Section 8.
 
 ### Per-agent repo layout (standard across all agents)
 
@@ -634,27 +771,27 @@ banking-profiling-agent/           # Example: Agent 1
 ├── requirements.txt
 ├── .env.example
 ├── README.md                       # Includes Loom demo link + Databricks deploy section
+├── GEMINI.md                       # AI coding agent directives for this repo
 ├── data/
-│   ├── raw/                        # Faker-generated CSVs
+│   ├── raw/                        # Source data (CSVs or Delta reads)
 │   └── delta/                      # Agent output (Delta Lake)
 ├── shared/                         # Copied Pydantic contracts + Spark utils
 │   ├── models/
 │   │   └── profile_report.py
+│   ├── migrations/                 # Schema migration scripts (if needed)
 │   └── spark/
 │       └── session.py
 ├── src/
-│   ├── data_gen/                   # Faker data generator (Agent 1 only)
-│   │   ├── banking_faker.py
-│   │   └── schema_config.py
 │   ├── tools/                      # Agent-specific tools
 │   │   ├── schema_tool.py
 │   │   ├── stats_tool.py
 │   │   ├── pattern_tool.py
+│   │   ├── pii_tool.py
 │   │   └── relation_tool.py
 │   ├── agent/                      # LangGraph graph + state
 │   │   ├── profiling_agent.py
 │   │   ├── state.py
-│   │   └── prompts/
+│   │   └── prompts/                # Versioned prompt files (v1.0 — 2026-04-15)
 │   │       ├── system_prompt.py
 │   │       └── interpretation_prompt.py
 │   ├── api/
@@ -666,7 +803,8 @@ banking-profiling-agent/           # Example: Agent 1
 │   ├── test_schema_tool.py
 │   ├── test_stats_tool.py
 │   └── fixtures/
-│       └── sample_accounts.csv
+│       ├── sample_accounts.csv
+│       └── golden/                 # Golden data for Agent 7 evaluation
 ├── notebooks/
 │   └── profiling_demo.ipynb
 └── docs/
@@ -706,6 +844,7 @@ Each agent must pass these gates before the next agent starts:
 | ✅ Pydantic validation | Output model validates without exceptions |
 | ✅ Delta write | Output persisted to Delta Lake and readable |
 | ✅ FastAPI health check | `GET /health` returns 200 with agent metadata |
+| ✅ Audit contract | `GET /eval/dataset` returns valid `EvaluationSample` list for Agent 7 |
 | ✅ Loom video | 3-minute demo recorded and linked in README |
 | ✅ Databricks swap | README documents 3-line change for Databricks deployment |
 

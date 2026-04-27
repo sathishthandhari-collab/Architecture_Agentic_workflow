@@ -23,7 +23,7 @@ This document serves as the master template and engineering quality gate for the
 | **Logging** | **Structlog** | Structured JSON logs for observability. No `print()` calls. |
 | **Observability** | **MLflow** | Capture parameters, artifacts, and metrics. |
 | **API** | **FastAPI** | Non-blocking execution using `run_in_threadpool`. |
-| **Platform** | **Databricks** | Remote execution via `databricks-connect` and Unity Catalog is mandatory for BOTH Dev and Prod environments. Local file-based Delta is deprecated. |
+| **Platform** | **Databricks** | Remote execution via `databricks-connect` and Unity Catalog is mandatory for BOTH Dev and Prod environments. Dev targets `dev_banking_agents` catalog, Prod targets `prod_banking_agents`. No local file-based Delta. |
 
 ---
 
@@ -76,7 +76,7 @@ Every agent implementation plan must include a "Framework Coverage" section addr
 
 When tasked with planning a new agent:
 
-1.  **Research First:** Audit existing legacy code in `S:\DATA\Projects\Agentic-Workflows\Data_Profiling_Agent\` (if applicable).
+1.  **Research First:** Check for existing agent code in the corresponding agent repo (if this is an update, not a clean-slate build).
 2.  **Gap Analysis:** Compare current state against the 8-Dimension Framework.
 3.  **Draft Plan:** Create a phase-based implementation plan (Scaffolding → Tools → Agent → API → UI → Testing).
 4.  **Enforce Stack:** Ensure the requirements and Dockerfiles mirror the Global Tech Stack.
@@ -102,6 +102,16 @@ To allow **Agent 7 (The Auditor)** to programmatically evaluate any agent in the
     }
   ]
   ```
+
+- **Valid `evaluation_type` values:**
+
+  | Value | Scorer | When to Use |
+  |---|---|---|
+  | `schema_only` | Schema Scorer | Validate output structure matches expected Pydantic model (no value comparison) |
+  | `precision_recall` | Logic Scorer | Compare predicted vs expected fields for precision/recall/F1 |
+  | `sql_ast_match` | SQL Scorer | Parse and compare SQL ASTs using SQLGlot (Agent 6) |
+  | `fuzzy_match` | Fuzzy Scorer | Token-level similarity for free-text fields (thresholds configurable) |
+  | `semantic_match` | Semantic Judge | LLM-as-judge evaluation (optional, disabled by default) |
 
 ### B. Observability Requirement
 - All agents must use **MLflow Tracing**.

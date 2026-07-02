@@ -7,7 +7,7 @@
 - **Contracts:** All public and internal I/O models must use **Pydantic v2**.
 - **Logging:** Use `structlog` for structured JSON logging. Never use `print()`.
 - **Orchestration:** Use **LangGraph** compiled state graphs for the evaluator runtime.
-- **API:** Use **FastAPI** with non-blocking execution via `run_in_threadpool`.
+- **API:** Use **FastAPI** with asynchronous job execution via `BackgroundTasks`.
 - **Observability:** Use **MLflow** for params, metrics, and artifacts.
 
 ### B. Infrastructure Context
@@ -42,10 +42,12 @@ Those Delta audit records live in Unity Catalog, not in a local file-backed Delt
   - `load_agent_config`
   - `fetch_golden_dataset`
   - `normalize_samples`
+  - `pre_flight_check`
   - `run_predictions_batch`
   - `score_predictions`
   - `persist_audit_artifacts`
   - `publish_mlflow_summary`
+- `pre_flight_check` executes exactly one sample before the full batch. If the single sample fails with a connection error or 5xx, the run is aborted immediately as a `systemic_failure`.
 - Do not replace this with ad-hoc orchestration buried in the API layer.
 
 ### C. Public Contract Rules
@@ -71,12 +73,14 @@ Those Delta audit records live in Unity Catalog, not in a local file-backed Delt
 
 ### F. Reliability Guardrails
 - Batch execution must be concurrency-limited.
-- Timeouts and HTTP 5xx should retry with exponential backoff.
-- Partial batch failures must not abort successful sample evaluations.
+- Timeouts, HTTP 5xx, and HTTP 429 should retry with exponential backoff.
+- **Circuit Breaker:** if the failure rate hits 100% after the first 5 samples in `run_predictions_batch`, the batch is aborted immediately.
+- Partial batch failures (below circuit breaker threshold) must not abort successful sample evaluations.
 - Audit persistence is append-only.
 - Delta writes must never overwrite completed runs.
 - There is no local file-based Delta fallback in v1.
-- `POST /evaluate/{agent_name}` is synchronous in v1; API callers wait for the final summary.
+- `POST /evaluate/{agent_name}` is **asynchronous** in v1; it returns a `job_id` with `status="accepted"` immediately and runs the evaluation in a `BackgroundTask`. Use `GET /jobs/{job_id}` to poll for completion.
+- When `max_samples` is omitted in the API request, default it to `20`. CLI leaves omitted values uncapped.
 - Dev row limiting applies to Databricks table reads only, not to HTTP `/eval/dataset` payload fetches.
 
 ### G. Testing Protocol
